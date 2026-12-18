@@ -43,3 +43,6 @@ Run `python3 tests/benchmark_musa.py` for an independent synthetic S5000
 microbenchmark of the dense V22 mask, full graph build and CSR reducer. The
 reported workload uses explicit extended coordinates; periodic image
 enumeration is outside this operator package.
+
+For the Route 2 import signature, CSR error tolerance and target checks, see
+[`R2_INTEGRATION.md`](R2_INTEGRATION.md).
