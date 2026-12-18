@@ -38,3 +38,8 @@ The MUSA check compares V22 masks, neighbor graph fields, forward/backward CSR
 results, repeatability and `torch.library.opcheck` against CPU references. The
 CSR implementation supports strided FP32 payloads, empty rows, masked edges,
 and deterministic long-row splitting.
+
+Run `python3 tests/benchmark_musa.py` for an independent synthetic S5000
+microbenchmark of the dense V22 mask, full graph build and CSR reducer. The
+reported workload uses explicit extended coordinates; periodic image
+enumeration is outside this operator package.
