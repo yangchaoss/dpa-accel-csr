@@ -11,7 +11,7 @@ from typing import Optional
 
 import torch
 
-from .csr import make_csr
+from .csr import _make_csr_ready
 
 
 def _validate_mask_inputs(xyz: torch.Tensor, types: torch.Tensor, nloc: int, cutoff: float) -> None:
@@ -44,12 +44,11 @@ def _get_mask_kernel():
     import triton
     import triton.language as tl
 
-    @triton.jit(do_not_specialize=["size", "nloc", "nall", "cutoff_bits"])
-    def mask_kernel(
+    @triton.jit(do_not_specialize=["nloc", "nall", "cutoff_bits"])
+    def mask_row_kernel(
         xyz,
         types,
         output,
-        size,
         nloc,
         nall,
         cutoff_bits,
@@ -57,31 +56,37 @@ def _get_mask_kernel():
         WIDE: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
-        tile = tl.program_id(0)
+        row_id = tl.program_id(0)
+        tile = tl.program_id(1)
         if WIDE:
-            tile = tile.to(tl.int64)
+            row_id = row_id.to(tl.int64)
             nloc = nloc.to(tl.int64)
             nall = nall.to(tl.int64)
-        offset = tile * BLOCK + tl.arange(0, BLOCK)
-        index = tl.minimum(offset, size - 1)
-        frame = index // (nloc * nall)
-        row = (index // nall) % nloc
-        column = index % nall
-        a = frame * nall + row
-        b = frame * nall + column
-        dx = tl.load(xyz + 3 * b) - tl.load(xyz + 3 * a)
-        dy = tl.load(xyz + 3 * b + 1) - tl.load(xyz + 3 * a + 1)
-        dz = tl.load(xyz + 3 * b + 2) - tl.load(xyz + 3 * a + 2)
+        frame = row_id // nloc
+        local = row_id - frame * nloc
+        a = frame * nall + local
+        col = tile * BLOCK + tl.arange(0, BLOCK)
+        active = col < nall
+        b = frame * nall + col
+        ax = tl.load(xyz + 3 * a)
+        ay = tl.load(xyz + 3 * a + 1)
+        az = tl.load(xyz + 3 * a + 2)
+        bx = tl.load(xyz + 3 * b, mask=active, other=0.0)
+        by = tl.load(xyz + 3 * b + 1, mask=active, other=0.0)
+        bz = tl.load(xyz + 3 * b + 2, mask=active, other=0.0)
+        dx = bx - ax
+        dy = by - ay
+        dz = bz - az
         distance = tl.sqrt((dx * dx + dz * dz) + dy * dy)
         radius = cutoff_bits.to(tl.float64, bitcast=True)
         if not DOUBLE:
             radius = radius.to(tl.float32)
         ta = tl.load(types + a)
-        tb = tl.load(types + b)
-        valid = (row != column) & (ta >= 0) & (tb >= 0) & (distance <= radius)
-        tl.store(output + offset, valid, offset < size)
+        tb = tl.load(types + b, mask=active, other=0)
+        valid = (local != col) & (ta >= 0) & (tb >= 0) & (distance <= radius)
+        tl.store(output + row_id * nall + col, valid, mask=active)
 
-    return mask_kernel
+    return mask_row_kernel
 
 
 def _mask_musa(xyz: torch.Tensor, types: torch.Tensor, nloc: int, cutoff: float) -> torch.Tensor:
@@ -92,18 +97,18 @@ def _mask_musa(xyz: torch.Tensor, types: torch.Tensor, nloc: int, cutoff: float)
     output = torch.empty((frames, nloc, nall), dtype=torch.bool, device=xyz.device)
     cutoff_bits = struct.unpack("=q", struct.pack("=d", float(cutoff)))[0]
     kernel = _get_mask_kernel()
+    block = 256
     with torch.musa.device(xyz.device):
-        kernel[(triton.cdiv(size, 128),)](
+        kernel[(frames * nloc, triton.cdiv(nall, block))](
             xyz.contiguous(),
             types.contiguous(),
             output,
-            size,
             nloc,
             nall,
             cutoff_bits,
             xyz.dtype == torch.float64,
-            max(xyz.numel(), size + 127) >= 2**31,
-            128,
+            max(xyz.numel(), size + block) >= 2**31,
+            block,
             num_warps=4,
             enable_fp_fusion=False,
         )
@@ -163,16 +168,21 @@ def build_v22_graph(
     keep = torch.nonzero(v22_mask(xyz.detach(), types, nloc, cutoff).reshape(-1), as_tuple=False).flatten()
     rows = torch.div(keep, nall, rounding_mode="floor")
     frame = torch.div(rows, nloc, rounding_mode="floor")
-    local_dst = rows % nloc
-    extended_src = keep % nall
+    local_dst = rows - frame * nloc
+    extended_src = keep - rows * nall
     src_local = owner.reshape(-1).index_select(0, frame * nall + extended_src).to(torch.int64)
     src = frame * nloc + src_local
-    dst = frame * nloc + local_dst
+    dst = rows
     edge_index = torch.stack((src, dst), dim=0)
     edge_vec = xyz[frame, extended_src] - xyz[frame, local_dst]
     edge_mask = torch.ones((keep.numel(),), device=xyz.device, dtype=torch.bool)
-    destination_order, destination_row_ptr = make_csr(dst, frames * nloc)
-    source_order, source_row_ptr = make_csr(src, frames * nloc)
+    # The row-major mask scan emits destinations in nondecreasing order, so the
+    # stable destination permutation is the identity over the compacted edges.
+    destination_order = torch.arange(keep.numel(), dtype=torch.int64, device=xyz.device)
+    boundaries = torch.arange(frames * nloc + 1, dtype=torch.int64, device=xyz.device)
+    destination_row_ptr = torch.searchsorted(dst, boundaries).to(torch.int64)
+    # Owner bounds were validated above, so source endpoints are already in range.
+    source_order, source_row_ptr = _make_csr_ready(src, frames * nloc)
     n_node = torch.full((frames,), nloc, device=xyz.device, dtype=torch.int64)
     return DenseNeighborGraph(
         n_node=n_node,

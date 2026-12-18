@@ -9,31 +9,7 @@ from typing import Tuple
 import torch
 
 
-def make_csr(index: torch.Tensor, rows: int) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Stable-sort one edge endpoint and return its permutation and row pointer."""
-    if index.ndim != 1 or index.dtype not in (torch.int32, torch.int64):
-        raise ValueError("CSR index must be a one-dimensional integer tensor")
-    if type(rows) is not int or rows < 0:
-        raise ValueError("row count must be a nonnegative integer")
-    if index.numel() and bool(((index < 0) | (index >= rows)).any()):
-        raise ValueError("CSR index is outside row range")
-    order = torch.argsort(index, stable=True)
-    counts = torch.bincount(index.to(torch.int64), minlength=rows)
-    ptr = torch.empty((rows + 1,), dtype=torch.int64, device=index.device)
-    ptr[0] = 0
-    if rows:
-        ptr[1:] = torch.cumsum(counts, dim=0)
-    return order.to(torch.int64), ptr
-
-
-def validate_csr_view(
-    data: torch.Tensor,
-    dst: torch.Tensor,
-    order: torch.Tensor,
-    ptr: torch.Tensor,
-    mask: torch.Tensor,
-) -> None:
-    """Reject stale CSR views, masked-order errors and invalid destinations."""
+def _csr_extent(data: torch.Tensor, dst: torch.Tensor, order: torch.Tensor, ptr: torch.Tensor, mask: torch.Tensor) -> Tuple[int, int]:
     edges = data.shape[0] if data.ndim == 2 else -1
     nodes = ptr.numel() - 1 if ptr.ndim == 1 else -1
     if (
@@ -49,6 +25,99 @@ def validate_csr_view(
         or mask.dtype != torch.bool
     ):
         raise ValueError("invalid CSR tensor metadata")
+    return edges, nodes
+
+
+def _make_csr_ready(index: torch.Tensor, rows: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Stable-sort an index already validated to lie in ``[0, rows)``."""
+    device = index.device
+    if index.numel() == 0:
+        order = torch.empty((0,), dtype=torch.int64, device=device)
+        ptr = torch.zeros((rows + 1,), dtype=torch.int64, device=device)
+        return order, ptr
+    if rows <= 2**31 - 1:
+        key = index if index.dtype == torch.int32 else index.to(torch.int32)
+    else:
+        key = index.to(torch.int64)
+    order = torch.argsort(key, stable=True)
+    sorted_key = key.index_select(0, order)
+    boundaries = torch.arange(rows + 1, dtype=key.dtype, device=device)
+    ptr = torch.searchsorted(sorted_key, boundaries).to(torch.int64)
+    return order.to(torch.int64), ptr
+
+
+def make_csr(index: torch.Tensor, rows: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Stable-sort one edge endpoint and return its permutation and row pointer."""
+    if index.ndim != 1 or index.dtype not in (torch.int32, torch.int64):
+        raise ValueError("CSR index must be a one-dimensional integer tensor")
+    if type(rows) is not int or rows < 0:
+        raise ValueError("row count must be a nonnegative integer")
+    if index.numel() and bool(((index < 0) | (index >= rows)).any()):
+        raise ValueError("CSR index is outside row range")
+    return _make_csr_ready(index, rows)
+
+
+@lru_cache(maxsize=1)
+def _get_validate_kernels():
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def check_edges(
+        order,
+        dst,
+        mask,
+        visited,
+        counts,
+        flag,
+        edges,
+        nodes,
+        so,
+        sd,
+        sm,
+        BLOCK: tl.constexpr,
+    ):
+        pos = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+        active = pos < edges
+        e = tl.load(order + pos * so, mask=active, other=0).to(tl.int64)
+        in_range = active & (e >= 0) & (e < edges)
+        es = tl.where(in_range, e, 0)
+        d = tl.load(dst + es * sd, mask=in_range, other=0).to(tl.int64)
+        m = tl.load(mask + es * sm, mask=in_range, other=0).to(tl.int32)
+        dst_bad = in_range & ((d < 0) | (d >= nodes))
+        old = tl.atomic_xchg(visited + es, 1, mask=in_range)
+        dup_bad = in_range & (old != 0)
+        key = tl.where(m != 0, d, nodes)
+        hist_mask = in_range & (m != 0) & (d >= 0) & (d < nodes)
+        tl.atomic_add(counts + tl.where(hist_mask, d, 0), 1, mask=hist_mask)
+        next_pos = pos + 1
+        has_next = active & (next_pos < edges)
+        e2 = tl.load(order + next_pos * so, mask=has_next, other=0).to(tl.int64)
+        r2 = has_next & (e2 >= 0) & (e2 < edges)
+        es2 = tl.where(r2, e2, 0)
+        d2 = tl.load(dst + es2 * sd, mask=r2, other=0).to(tl.int64)
+        m2 = tl.load(mask + es2 * sm, mask=r2, other=0).to(tl.int32)
+        key2 = tl.where(m2 != 0, d2, nodes)
+        mono_bad = r2 & (key > key2)
+        bad = (active & ~in_range) | dst_bad | dup_bad | mono_bad
+        tl.atomic_add(flag, tl.sum(bad.to(tl.int32), axis=0))
+
+    @triton.jit
+    def check_ptr(ptr, counts, flag, nodes, sp, BLOCK: tl.constexpr):
+        idx = tl.arange(0, BLOCK)
+        valid = idx < nodes
+        c = tl.load(counts + idx, mask=valid, other=0)
+        prefix = tl.cumsum(c, axis=0)
+        p = tl.load(ptr + (idx + 1) * sp, mask=valid, other=0).to(tl.int64)
+        bad = valid & (p != prefix.to(tl.int64))
+        p0 = tl.load(ptr).to(tl.int64)
+        n_bad = tl.sum(bad.to(tl.int32), axis=0) + (p0 != 0).to(tl.int32)
+        tl.atomic_add(flag, n_bad)
+
+    return check_edges, check_ptr
+
+
+def _validate_csr_slow(data: torch.Tensor, dst: torch.Tensor, order: torch.Tensor, ptr: torch.Tensor, mask: torch.Tensor, edges: int, nodes: int) -> None:
     edge_ids = torch.arange(edges, device=data.device, dtype=order.dtype)
     if not torch.equal(torch.sort(order).values, edge_ids):
         raise ValueError("CSR order must be an edge permutation")
@@ -58,6 +127,56 @@ def validate_csr_view(
     boundaries = torch.arange(nodes + 1, device=data.device, dtype=dst.dtype)
     if not bool((keys[1:] >= keys[:-1]).all()) or not torch.equal(torch.searchsorted(keys, boundaries), ptr):
         raise ValueError("CSR row pointer does not match ordered active edges")
+
+
+def _validate_csr_musa(data: torch.Tensor, dst: torch.Tensor, order: torch.Tensor, ptr: torch.Tensor, mask: torch.Tensor, edges: int, nodes: int) -> None:
+    import triton
+
+    check_edges, check_ptr = _get_validate_kernels()
+    scratch = torch.zeros((edges + nodes + 1,), dtype=torch.int32, device=data.device)
+    visited = scratch[:edges]
+    counts = scratch[edges:edges + nodes]
+    flag = scratch[edges + nodes:edges + nodes + 1]
+    with torch.musa.device(data.device):
+        if edges:
+            check_edges[(triton.cdiv(edges, 512),)](
+                order,
+                dst,
+                mask,
+                visited,
+                counts,
+                flag,
+                edges,
+                nodes,
+                order.stride(0),
+                dst.stride(0),
+                mask.stride(0),
+                512,
+                num_warps=4,
+            )
+        if nodes <= 8191:
+            block = triton.next_power_of_2(max(nodes, 1))
+            check_ptr[(1,)](ptr, counts, flag, nodes, ptr.stride(0), block, num_warps=4)
+        else:
+            _validate_csr_slow(data, dst, order, ptr, mask, edges, nodes)
+            return
+    if int(flag.item()) != 0:
+        _validate_csr_slow(data, dst, order, ptr, mask, edges, nodes)
+
+
+def validate_csr_view(
+    data: torch.Tensor,
+    dst: torch.Tensor,
+    order: torch.Tensor,
+    ptr: torch.Tensor,
+    mask: torch.Tensor,
+) -> None:
+    """Reject stale CSR views, masked-order errors and invalid destinations."""
+    edges, nodes = _csr_extent(data, dst, order, ptr, mask)
+    if data.device.type == "musa":
+        _validate_csr_musa(data, dst, order, ptr, mask, edges, nodes)
+        return
+    _validate_csr_slow(data, dst, order, ptr, mask, edges, nodes)
 
 
 def _reduce_cpu(data: torch.Tensor, order: torch.Tensor, ptr: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
@@ -135,9 +254,8 @@ def _reduce_musa(data: torch.Tensor, order: torch.Tensor, ptr: torch.Tensor) -> 
         raise RuntimeError("MUSA CSR supports FP32 payloads")
     if not edges or not nodes or not channels:
         return data.new_zeros((nodes, channels))
-    lengths = ptr[1:] - ptr[:-1]
-    parts = 4 if edges > 4096 and int(lengths.max()) > 4096 else 1
-    partials = data.new_empty((parts, nodes, channels))
+    parts = 4 if edges > 4096 and edges > nodes * 1024 else 1
+    partials = data.new_empty((nodes, channels)) if parts == 1 else data.new_empty((parts, nodes, channels))
     kernel = _get_reduce_kernel()
     with torch.musa.device(data.device):
         kernel[(nodes, triton.cdiv(channels, 32), parts)](
@@ -157,7 +275,7 @@ def _reduce_musa(data: torch.Tensor, order: torch.Tensor, ptr: torch.Tensor) -> 
             num_warps=1,
         )
     if parts == 1:
-        return partials[0]
+        return partials
     return (partials[0] + partials[1]) + (partials[2] + partials[3])
 
 
