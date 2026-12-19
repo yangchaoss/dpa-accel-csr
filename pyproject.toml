@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "musa-ops-v22-csr"
+version = "0.1.0"
+description = "Standalone V22 MUSA neighbor search and deterministic CSR reduction primitives"
+requires-python = ">=3.9"
+dependencies = ["torch>=2.4"]
+license = "LGPL-3.0-or-later"
+
+[project.optional-dependencies]
+musa = ["triton>=3.0"]
+test = ["pytest>=7"]
+
+[tool.setuptools.packages.find]
+include = ["musa_ops*"]
