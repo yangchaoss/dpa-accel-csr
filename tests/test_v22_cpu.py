@@ -1,3 +1,4 @@
+import pytest
 import torch
 
 from musa_ops import build_v22_graph, v22_mask
@@ -66,3 +67,14 @@ def test_empty_neighbor_graph_has_valid_csr():
     assert graph.edge_index.shape == (2, 0)
     assert graph.edge_vec.shape == (0, 3)
     assert graph.destination_row_ptr.tolist() == [0, 0, 0]
+
+
+def test_owner_out_of_local_range_is_rejected_fail_closed():
+    xyz = torch.tensor([[[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]]])
+    types = torch.zeros((1, 2), dtype=torch.int64)
+    owner = torch.tensor([[0, 2]], dtype=torch.int64)  # 2 is outside [0, nloc)
+    with pytest.raises(ValueError, match="owner"):
+        build_v22_graph(xyz, types, owner, 2, 1.0)
+    negative = torch.tensor([[0, -1]], dtype=torch.int64)
+    with pytest.raises(ValueError, match="owner"):
+        build_v22_graph(xyz, types, negative, 2, 1.0)
